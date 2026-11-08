@@ -2,18 +2,31 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from json import dumps, loads
 from os import getenv
+from time import monotonic, sleep
 from typing import Any, cast
 
-from requests import Session, post
+from requests import Response, Session, post
+
+USER_AGENT = "spot-pricing/0.1"
 
 
 class ChargeHistory:
     """Fetch charge history from Zaptec
 
-    API documented at https://api.zaptec.com/help/index.html
+    API documented at https://docs.zaptec.com/reference/api_sessions_archived_get
     """
 
+    PAGE_SIZE = 100
+    # Zaptec rate limits the token endpoint to one request per second per IP
+    # and rejects anything over it, so retry rejected token requests once
+    TOKEN_RETRY_STATUSES = (429, 503)
+    TOKEN_RETRY_DELAY_SECONDS = 1.0
+    # Request a new token this long before the current one expires
+    TOKEN_EXPIRY_MARGIN_SECONDS = 60.0
+
     def __init__(self) -> None:
+        self._token: str | None = None
+        self._token_expires_at = 0.0
         self.user_name = getenv("ZAPTEC_USERNAME")
         self.password = getenv("ZAPTEC_PASSWORD")
         self.api_key = getenv("ZAPTEC_APIKEY")
@@ -25,16 +38,30 @@ class ChargeHistory:
             )
 
     def fetch(self, installation_id: str, start: datetime, end: datetime) -> str:
+        """Fetch completed sessions that ended within [start, end)
+
+        The result is in the legacy chargehistory format ({"Data": [...]}) so
+        that ChargeHistoryParser and previously cached months keep working.
+        """
+        data: list[dict[str, Any]] = []
+        cursor: str | None = None
         with self._create_session() as session:
-            first_page = self._fetch_page(session, 0, installation_id, start, end)
-            data = first_page["Data"]
-            pages = first_page["Pages"]
-            for page in range(1, pages):
-                current_page = self._fetch_page(
-                    session, page, installation_id, start, end
+            while True:
+                page = self._fetch_page(session, cursor, installation_id, start, end)
+                sessions: list[dict[str, Any]] = _field(page, "sessions") or []
+                data.extend(
+                    _to_legacy_session(item)
+                    for item in sessions
+                    if not _field(item, "voided")
                 )
-                data.extend(current_page["Data"])
-            return dumps({"Data": data}, ensure_ascii=False)
+                if not _field(page, "hasMore"):
+                    break
+                cursor = _field(page, "cursor")
+                if not cursor:
+                    raise RuntimeError(
+                        "Zaptec reported more sessions but returned no cursor!"
+                    )
+        return dumps({"Data": data}, ensure_ascii=False)
 
     def available_installation_ids(self) -> list[str]:
         with self._create_session() as session:
@@ -45,7 +72,7 @@ class ChargeHistory:
     def _fetch_page(
         self,
         session: Session,
-        page: int,
+        cursor: str | None,
         installation_id: str,
         start: datetime,
         end: datetime,
@@ -54,13 +81,13 @@ class ChargeHistory:
             "InstallationId": installation_id,
             "From": start.isoformat(),
             "To": end.isoformat(),
-            "DetailLevel": "1",
-            "PageSize": "10",
-            "PageIndex": str(page),
+            "PageSize": str(self.PAGE_SIZE),
         }
-        headers = {"Accept": "text/plain"}
+        if cursor:
+            params["Cursor"] = cursor
+        headers = {"Accept": "application/json"}
         r = session.get(
-            "https://api.zaptec.com/api/chargehistory",
+            "https://api.zaptec.com/api/sessions/archived",
             params=params,
             headers=headers,
         )
@@ -77,7 +104,24 @@ class ChargeHistory:
         return r.json()
 
     def _get_token(self) -> str:
-        token_response = post(
+        """Return an access token, reusing the previous one while it is valid"""
+        if self._token and monotonic() < self._token_expires_at:
+            return self._token
+        token_response = self._request_token()
+        if token_response.status_code in self.TOKEN_RETRY_STATUSES:
+            sleep(self.TOKEN_RETRY_DELAY_SECONDS)
+            token_response = self._request_token()
+        token_response.raise_for_status()
+        token_json = token_response.json()
+        expires_in = float(token_json.get("expires_in", 0))
+        self._token = token_json["access_token"]
+        self._token_expires_at = (
+            monotonic() + expires_in - self.TOKEN_EXPIRY_MARGIN_SECONDS
+        )
+        return cast(str, self._token)
+
+    def _request_token(self) -> Response:
+        return post(
             "https://api.zaptec.com/oauth/token",
             data={
                 "grant_type": "password",
@@ -86,20 +130,69 @@ class ChargeHistory:
             },
             headers={
                 "content-type": "application/x-www-form-urlencoded",
+                "User-Agent": USER_AGENT,
             },
             allow_redirects=False,
         )
-        token_response.raise_for_status()
-        return token_response.json()["access_token"]
 
     def _create_session(self) -> Session:
         session = Session()
+        session.headers.update({"User-Agent": USER_AGENT})
         if self.api_key:
             session.headers.update({"X-Api-Key": self.api_key})
         else:
             token = self._get_token()
             session.headers.update({"Authorization": f"Bearer {token}"})
         return session
+
+
+def _field(item: dict[str, Any], name: str) -> Any:  # noqa: ANN401
+    """Case-insensitive field lookup
+
+    Zaptec documents camelCase field names, but the legacy endpoint returned
+    PascalCase, so accept either.
+    """
+    if name in item:
+        return item[name]
+    lower_name = name.lower()
+    for key, value in item.items():
+        if key.lower() == lower_name:
+            return value
+    return None
+
+
+def _to_legacy_session(item: dict[str, Any]) -> dict[str, Any]:
+    """Convert an archived session into the legacy chargehistory session format"""
+    energy = _field(item, "energy") or 0.0
+    session: dict[str, Any] = {
+        "Id": _field(item, "id"),
+        "Energy": energy,
+        "StartDateTime": _field(item, "startDateTime"),
+    }
+    end_time = _field(item, "endDateTime")
+    if end_time is not None:
+        session["EndDateTime"] = end_time
+    user = _field(item, "authorizedUser")
+    if user and _field(user, "email"):
+        session["UserId"] = _field(user, "id")
+        session["UserEmail"] = _field(user, "email")
+        session["UserUserName"] = _field(user, "email")
+        session["UserFullName"] = _field(user, "fullName")
+    energy_details = _field(item, "energyDetails")
+    if energy_details:
+        # Zaptec documents these as cumulative kWh, but the API returns the
+        # energy of each interval, the same as the legacy endpoint did
+        details: list[dict[str, Any]] = []
+        for point in energy_details:
+            timestamp = fallback_utc(datetime.fromisoformat(_field(point, "timestamp")))
+            details.append(
+                {
+                    "Timestamp": timestamp.isoformat(),
+                    "Energy": float(_field(point, "energy") or 0.0),
+                }
+            )
+        session["EnergyDetails"] = details
+    return session
 
 
 def time_floor(time: datetime, floor_to_seconds: int = 15 * 60) -> datetime:

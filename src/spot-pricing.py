@@ -84,7 +84,7 @@ class ZaptecSpotPricing:
                         "to indicate which one to use!"
                     )
                 installation_id = available_ids[0]
-            data = ChargeHistory().fetch(installation_id, start, end)
+            data = charge_history.fetch(installation_id, start, end)
             with open(zaptec_cache_file, "w", encoding="utf-8") as stream:
                 stream.write(data)
         with open(zaptec_cache_file, encoding="utf-8") as stream:
