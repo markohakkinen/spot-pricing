@@ -42,23 +42,39 @@ class DayAheadPrices:
 class DayAheadPricesParser:
     """Parse document received from ENTSO-E
 
-    Retrieve hourly pricing information.
+    Retrieve pricing information for every interval of the given resolution.
+    Curve type A03 omits a point whose price equals the previous point's, so
+    each interval without a point gets the price of the point before it, up to
+    the end of its period.
     """
 
     def parse(self, data: str) -> dict[datetime, float]:
-        result = {}
+        result: dict[datetime, float] = {}
         root = ElementTree.fromstring(data)
         ns = {"doc": re.match(r"\{(.*)\}", root.tag).group(1)}  # type: ignore
-        for time_series in root.findall(".//doc:TimeSeries", ns):
-            time_interval = time_series.find(".//doc:timeInterval", ns)
-            start = time_interval.find("doc:start", ns)  # type: ignore
-            start_time = datetime.fromisoformat(start.text)  # type: ignore
-            resolution = time_series.find(".//doc:resolution", ns)
+        for period in root.findall(".//doc:TimeSeries/doc:Period", ns):
+            start_time = datetime.fromisoformat(
+                period.find("doc:timeInterval/doc:start", ns).text  # type: ignore
+            )
+            end_time = datetime.fromisoformat(
+                period.find("doc:timeInterval/doc:end", ns).text  # type: ignore
+            )
+            resolution = period.find("doc:resolution", ns)
             resolution_minutes = int(re.match(r"PT(\d*)M", resolution.text).group(1))  # type: ignore
-            for point in time_series.findall(".//doc:Point", ns):
+            step = timedelta(minutes=resolution_minutes)
+            prices: dict[int, float] = {}
+            for point in period.findall("doc:Point", ns):
                 position = int(point.find("doc:position", ns).text)  # type: ignore
-                price = float(point.find("doc:price.amount", ns).text)  # type: ignore
-                delta = timedelta(minutes=resolution_minutes * (position - 1))
-                time = start_time + delta
+                prices[position] = float(point.find("doc:price.amount", ns).text)  # type: ignore
+            if not prices:
+                continue
+            first_position = min(prices)
+            price = prices[first_position]
+            position = first_position
+            time = start_time + step * (position - 1)
+            while time < end_time:
+                price = prices.get(position, price)
                 result[time] = price
-        return dict(sorted(result.items()))  # type: ignore
+                position += 1
+                time += step
+        return dict(sorted(result.items()))
